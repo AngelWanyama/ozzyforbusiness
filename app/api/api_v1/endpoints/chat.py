@@ -9,6 +9,7 @@ from app.schemas.chat import (
 from app.schemas.receipt import ReceiptScanResponse
 from app.schemas.greeting import GreetingResponse
 from app.services.chat_engine import chat_engine
+from app.services.chat_memory import record_message
 from app.services.ai_client import ai_client
 from app.services import onboarding_engine as ob
 from app.services.receipt_scanner import receipt_scanner
@@ -32,7 +33,13 @@ async def process_chat(
     current_user: User = Depends(get_current_user),
 ):
     try:
+        # Volume 2: the entrepreneur's message is stored *before* the AI call, so it survives an
+        # AI failure and the next turn can still see what was said (Volume 15). Ozzy's reply is
+        # stored after, once it actually exists.
+        await record_message(db, current_user, "user", request.text)
         result = await chat_engine.handle_message(db, current_user, request.text)
+        if result.get("reply"):
+            await record_message(db, current_user, "assistant", result["reply"])
         return ChatResponse(**result)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

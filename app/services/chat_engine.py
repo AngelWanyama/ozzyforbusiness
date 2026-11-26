@@ -28,6 +28,7 @@ from app.models.invite import Invite
 from app.models.chat_proposal import ChatProposal
 from app.models.user import User
 from app.services.ai_client import ai_client
+from app.services.chat_memory import recent_history
 from app.services.invoice_parser import invoice_parser
 from app.services.financials import calculate_period_financials
 
@@ -652,7 +653,14 @@ class ChatEngine:
 
     async def _run_ai_turn(self, db: AsyncSession, user: User, text: str, pending: Optional[ChatProposal]) -> Dict[str, Any]:
         system_prompt = await _system_prompt(db, user, pending)
-        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": text}]
+        # Volume 2/14: the recent conversation must be part of every model call, not just the
+        # current message -- so a follow-up like "make it 3 instead" or "same customer as
+        # before" resolves against what was actually said a few turns ago. The window and its
+        # business/user scoping live in app/services/chat_memory.py (Volume 15).
+        history = await recent_history(db, user, current_turn_text=text)
+        messages = [{"role": "system", "content": system_prompt}]
+        messages.extend(history)
+        messages.append({"role": "user", "content": text})
         last_result: Optional[Dict[str, Any]] = None
 
         for _ in range(MAX_TOOL_STEPS):

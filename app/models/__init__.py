@@ -9,3 +9,4 @@ from app.models.invite import Invite
 from app.models.invoice import Invoice, InvoiceItem
 from app.models.customer import Customer
 from app.models.chat_proposal import ChatProposal
+from app.models.chat_message import ChatMessage
