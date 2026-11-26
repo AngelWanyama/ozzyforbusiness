@@ -3,10 +3,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from typing import List
 from datetime import datetime, timedelta
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, require_owner
 from app.models.user import User
 from app.models.transaction import Transaction as TransactionModel
-from app.schemas.transaction import Transaction, TransactionCreate, TransactionHistory
+from app.schemas.transaction import Transaction, TransactionCreate, TransactionHistory, TransactionUpdate
+from app.services.transaction_corrections import (
+    CorrectionError, apply_edit, delete_transaction, get_owned_transaction,
+)
 import uuid
 
 router = APIRouter()
@@ -74,3 +77,69 @@ async def read_transactions(
     items = result.scalars().all()
 
     return {"total": total, "items": items}
+
+
+# ─── Correcting an entry (owner only, 2026-11-26) ────────────────────────────────────────────
+# The owner can edit or delete any entry she recorded. A Worker never can: both endpoints are
+# gated on require_owner, and everything is scoped to the caller's own business_id, so an id
+# belonging to another business is a plain 404, never a silent success.
+# The ripple (stock, cost of goods, customer balance) lives in
+# app/services/transaction_corrections.py, shared with the chat layer so both routes behave alike.
+
+async def _owned_or_404(db: AsyncSession, current_user: User, transaction_id: uuid.UUID) -> TransactionModel:
+    business_id = current_user.business_id or current_user.id
+    transaction = await get_owned_transaction(db, business_id, transaction_id)
+    if transaction is None:
+        raise HTTPException(status_code=404, detail="That entry isn't in your records.")
+    return transaction
+
+
+@router.put("/{transaction_id}", response_model=Transaction)
+async def update_transaction(
+    *,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_owner),
+    transaction_id: uuid.UUID,
+    transaction_in: TransactionUpdate,
+):
+    business_id = current_user.business_id or current_user.id
+    transaction = await _owned_or_404(db, current_user, transaction_id)
+
+    changes = transaction_in.model_dump(exclude_unset=True)
+    if "type" in changes:
+        if changes["type"] != transaction.type:
+            raise HTTPException(
+                status_code=400,
+                detail="An entry can't change from a sale to an expense. Delete it and record the new one instead.",
+            )
+        changes.pop("type")
+
+    if not changes:
+        return transaction
+
+    try:
+        await apply_edit(db, business_id, transaction, changes)
+    except CorrectionError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await db.commit()
+    await db.refresh(transaction)
+    return transaction
+
+
+@router.delete("/{transaction_id}")
+async def remove_transaction(
+    *,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_owner),
+    transaction_id: uuid.UUID,
+):
+    transaction = await _owned_or_404(db, current_user, transaction_id)
+    try:
+        described = await delete_transaction(db, transaction)
+    except Exception:
+        await db.rollback()
+        raise
+    await db.commit()
+    return {"ok": True, "message": f"Deleted the {described}. Stock and profit have been updated."}

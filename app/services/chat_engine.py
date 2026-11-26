@@ -31,6 +31,10 @@ from app.services.ai_client import ai_client
 from app.services.chat_memory import recent_history
 from app.services.invoice_parser import invoice_parser
 from app.services.financials import calculate_period_financials
+from app.services.transaction_corrections import (
+    CorrectionError, apply_edit, delete_transaction, describe_change, get_owned_transaction,
+    get_item, phrase, stock_after,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,8 @@ OWNER_ONLY_FUNCTIONS = {
     "generate_document_preview", "send_document", "mark_document_paid",
     "update_profile_field", "propose_currency_change", "commit_currency_change",
     "generate_worker_invite", "propose_remove_worker", "commit_remove_worker",
+    # Volume 17: a Worker can never edit or delete a recorded entry either.
+    "propose_edit_transaction", "propose_delete_transaction",
 }
 
 # Functions that write nothing on the model's PROPOSE turn, they compute a preview, get stored
@@ -65,6 +71,7 @@ PROPOSAL_FUNCTIONS = {
     "generate_document_preview", "propose_currency_change",
     "generate_worker_invite", "propose_remove_worker", "mark_document_paid",
     "update_profile_field", "propose_restock",
+    "propose_edit_transaction", "propose_delete_transaction",
 }
 
 READ_ONLY_FUNCTIONS = {"get_report_summary", "get_recent_activity", "get_inventory", "list_low_stock"}
@@ -281,6 +288,48 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"worker_phone_number": {"type": "string"}}, "required": ["worker_phone_number"]},
     }},
     {"type": "function", "function": {
+        "name": "propose_edit_transaction",
+        "description": (
+            "PROPOSE step, correcting an entry the owner has ALREADY recorded (Volume 6). Returns "
+            "a before → after preview, never writes to the database.\n"
+            "AUTHORITY RULE, this is the whole condition for using it: call this ONLY when the "
+            "owner explicitly tells you to change a recorded entry she is pointing at -- 'change "
+            "that dress sale to 3', 'the rent I just added was 250000 not 300000', 'make that 2 "
+            "bags instead of 3', 'that sale was on Tuesday'. If an entry merely LOOKS wrong to "
+            "you, say what you noticed and ask her -- never call this on your own initiative, and "
+            "never as part of recording a new sale or expense (those have propose_sale / "
+            "propose_expense).\n"
+            "Pass `which` as the owner's own words for the entry, e.g. 'the dress sale', 'the "
+            "rent I just added'. Omit `which` ONLY when she clearly means the entry you were just "
+            "talking about. Pass only the fields that actually change."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "which": {"type": "string", "description": "The owner's words identifying the entry. Omit when she means the entry just discussed."},
+            "new_amount": {"type": "number", "description": "The new total, only if it changes."},
+            "new_quantity": {"type": "number", "description": "The new quantity, only if it changes."},
+            "new_description": {"type": "string", "description": "New wording for the entry, only if she asks for it."},
+            "new_category": {"type": "string", "description": "New expense category, only if it changes."},
+            "new_item_name": {"type": "string", "description": "The product this entry is for, only when she says it was a different product."},
+            "new_date": {"type": "string", "description": "YYYY-MM-DD, only when she says it happened on a different day."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "propose_delete_transaction",
+        "description": (
+            "PROPOSE step, removing an entry the owner has ALREADY recorded (Volume 6). Returns a "
+            "preview, never writes to the database.\n"
+            "AUTHORITY RULE: call this ONLY when the owner explicitly tells you to delete or "
+            "remove a recorded entry -- 'delete the rent I just added', 'that sale was a mistake, "
+            "remove it'. Never on your own initiative: if something looks wrong, point it out and "
+            "ask, do not act. Never for a sale or expense being recorded right now, that is "
+            "propose_sale / propose_expense. Pass `which` as her own words for the entry, omit it "
+            "only when she means the entry just discussed."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "which": {"type": "string", "description": "The owner's words identifying the entry. Omit when she means the entry just discussed."},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
         "name": "get_report_summary",
         "description": (
             "Owner-only (Volume 10). Real sales, cost of goods sold, expenses, and profit for a "
@@ -438,6 +487,12 @@ def _authority_levels_block() -> str:
         "(\"recorded\", \"done\", \"saved\", \"added that for you\") unless a matching function was "
         "actually called this turn and a real confirmation was already given, an L3/L4 action is "
         "never described as complete from words alone. Never guess a number, call the matching read-only tool. "
+        "CORRECTING AN ENTRY SHE ALREADY RECORDED is a different act from recording one, and a "
+        "stricter one: she may edit or delete any entry herself in the app, and you may act only "
+        "when she explicitly tells you to, through propose_edit_transaction / "
+        "propose_delete_transaction. Never because a figure looks wrong to you, not to tidy "
+        "anything up, not as a follow-up to something she just recorded -- if something looks off, "
+        "say what you noticed and ask her, and wait. "
         "No L3 action is ever taken from an ambiguous message, if you're not certain what a money "
         "detail actually means (not just whether you know it), ask one direct, specific question in "
         "plain text instead of calling a tool with a guessed value. This is the core of what makes "
@@ -540,6 +595,11 @@ class ChatEngine:
     # same-session undo. Not persisted, an undo only needs to survive the current process,
     # and this never holds more than one entry per active user.
     _last_profile_edit: Dict[str, Dict[str, Any]] = {}
+    # Volume 6 "undo that": the last sale or expense this user confirmed, so the next "undo
+    # that" can reverse that entry itself -- stock, cost of goods and customer balance included.
+    # Same in-memory, session-scoped pattern (and limitation) as the profile-edit undo above;
+    # _handle_undo falls back to the newest entry from the last 15 minutes if this is empty.
+    _last_transaction_undo: Dict[str, Dict[str, Any]] = {}
 
     async def handle_message(self, db: AsyncSession, user: User, text: str) -> Dict[str, Any]:
         if not ai_client.is_available:
@@ -734,6 +794,10 @@ class ChatEngine:
             return await self._propose_update_profile_field(db, user, args)
         if name == "propose_restock":
             return await self._propose_restock(db, user, business_id, args)
+        if name == "propose_edit_transaction":
+            return await self._propose_edit_transaction(db, user, business_id, args)
+        if name == "propose_delete_transaction":
+            return await self._propose_delete_transaction(db, user, business_id, args)
         if name == "send_document":
             # send_document only makes sense as the COMMIT half of a pending document proposal
             #, if there's nothing pending, there's nothing to send yet.
@@ -1013,6 +1077,161 @@ class ChatEngine:
         proposal = await _create_proposal(db, user, "propose_restock", payload, preview)
         return {"reply": preview, "action": "confirm", "proposal_id": str(proposal.id)}
 
+    # ─── Correcting an entry already recorded (owner-only, explicit instruction only) ───────
+    # Owner's rule, 2026-11-26: she may edit or delete any entry herself in the app; Ozzy may
+    # only when she explicitly tells it to, and always through PROPOSE -> COMMIT. The ripple
+    # (stock, cost of goods, customer balance) is applied by app/services/transaction_corrections.py
+    # on commit, shared with the REST endpoints so both routes behave identically.
+
+    _WHICH_STOPWORDS = {
+        "the", "that", "this", "one", "entry", "record", "sale", "expense", "restock", "just",
+        "added", "recorded", "last", "it", "a", "an", "i", "me", "my", "was", "is", "for", "of",
+        "to", "and", "please", "change", "delete", "remove", "correct", "wrong", "make", "instead",
+        "not", "should", "be", "had", "have", "with", "on", "at", "new", "old",
+    }
+
+    async def _resolve_transaction(self, db: AsyncSession, business_id, which: str = ""):
+        """Find the entry the owner means. Recent entries first, because "that one" is almost
+        always the entry just discussed -- chat_memory.py keeps the words, this keeps the
+        records those words point at. Returns (transaction, candidates)."""
+        stmt = (
+            select(Transaction, Item.name)
+            .outerjoin(Item, Item.id == Transaction.item_id)
+            .where(Transaction.business_id == business_id)
+            .order_by(Transaction.transaction_date.desc())
+            .limit(25)
+        )
+        rows = list((await db.execute(stmt)).all())
+        if not rows:
+            return None, []
+
+        def haystack(transaction: Transaction, item_name: Optional[str]) -> str:
+            return " ".join(filter(None, [
+                transaction.description or "", transaction.category or "",
+                transaction.type.value, item_name or "",
+            ])).lower()
+
+        which = (which or "").strip()
+        if not which:
+            # No pointer given: the entry just discussed is the newest one on record.
+            return rows[0][0], rows
+
+        needle = which.lower()
+        for transaction, item_name in rows:
+            if needle in haystack(transaction, item_name):
+                return transaction, rows
+
+        words = [w for w in re.findall(r"[a-z0-9']+", needle) if len(w) > 2 and w not in self._WHICH_STOPWORDS]
+        if words:
+            for transaction, item_name in rows:
+                hay = haystack(transaction, item_name)
+                if all(w in hay for w in words):
+                    return transaction, rows
+        return None, rows
+
+    def _which_entry_reply(self, candidates, currency: str) -> str:
+        if not candidates:
+            return "I don't have any recorded entries to correct yet."
+        recent = "; ".join(
+            f"{phrase(t)} {_fmt(currency, t.amount)} ({t.transaction_date:%d %b})"
+            for t, _ in candidates[:4]
+        )
+        return f"I couldn't tell which entry you mean. The most recent ones are: {recent}. Which one?"
+
+    def _parse_change_date(self, raw: str, transaction: Transaction) -> Optional[datetime]:
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", ""))
+        except ValueError:
+            return None
+        if len(raw) <= 10:
+            # A bare date means "it happened that day", not "at midnight" -- keep the entry's time.
+            parsed = parsed.replace(
+                hour=transaction.transaction_date.hour,
+                minute=transaction.transaction_date.minute,
+                second=transaction.transaction_date.second,
+            )
+        return parsed
+
+    async def _propose_edit_transaction(self, db: AsyncSession, user: User, business_id, args: Dict[str, Any]) -> Dict[str, Any]:
+        transaction, candidates = await self._resolve_transaction(db, business_id, args.get("which") or "")
+        if transaction is None:
+            return {"reply": self._which_entry_reply(candidates, user.currency), "action": "reply"}
+
+        changes: Dict[str, Any] = {}
+        if args.get("new_amount") is not None:
+            changes["amount"] = Decimal(str(args["new_amount"]))
+        if args.get("new_quantity") is not None:
+            if transaction.type == TransactionType.EXPENSE:
+                return {"reply": "An expense doesn't have a quantity. Should I change the amount instead?", "action": "reply"}
+            changes["quantity"] = Decimal(str(args["new_quantity"]))
+        if (args.get("new_description") or "").strip():
+            changes["description"] = args["new_description"].strip()
+        if (args.get("new_category") or "").strip():
+            changes["category"] = args["new_category"].strip()
+
+        new_item_name: Optional[str] = None
+        if (args.get("new_item_name") or "").strip():
+            item = await _match_item(db, business_id, args["new_item_name"].strip())
+            if item is None:
+                return {
+                    "reply": f"I don't have \"{args['new_item_name'].strip()}\" in your products yet. Which product is it?",
+                    "action": "reply",
+                }
+            changes["item_id"] = item.id
+            new_item_name = item.name
+
+        if (args.get("new_date") or "").strip():
+            parsed = self._parse_change_date(args["new_date"].strip(), transaction)
+            if parsed is None:
+                return {"reply": "Which day was it? A date like 2026-11-24 works.", "action": "reply"}
+            changes["transaction_date"] = parsed
+
+        if not changes:
+            return {"reply": "What should I change about it, the amount, the quantity, or the description?", "action": "reply"}
+
+        old_item = await get_item(db, business_id, transaction.item_id)
+        stock_from = stock_to = None
+        if old_item is not None and "item_id" not in changes:
+            stock_from = Decimal(old_item.stock_level or 0)
+            stock_to = stock_after(transaction, old_item, changes)
+        preview = describe_change(
+            transaction, changes, user.currency,
+            old_item_name=old_item.name if old_item else None, new_item_name=new_item_name,
+            stock_from=stock_from, stock_to=stock_to,
+        )
+        payload = {
+            "transaction_id": str(transaction.id),
+            "changes": {
+                k: (str(v) if k == "item_id" else v.isoformat() if isinstance(v, datetime) else str(v))
+                for k, v in changes.items()
+            },
+        }
+        proposal = await _create_proposal(db, user, "propose_edit_transaction", payload, preview)
+        return {"reply": preview, "action": "confirm", "proposal_id": str(proposal.id)}
+
+    async def _propose_delete_transaction(self, db: AsyncSession, user: User, business_id, args: Dict[str, Any]) -> Dict[str, Any]:
+        transaction, candidates = await self._resolve_transaction(db, business_id, args.get("which") or "")
+        if transaction is None:
+            return {"reply": self._which_entry_reply(candidates, user.currency), "action": "reply"}
+
+        lines = [f"Delete this entry? {phrase(transaction)}, {_fmt(user.currency, transaction.amount)}."]
+        item = await get_item(db, business_id, transaction.item_id)
+        qty = Decimal(transaction.quantity or 0)
+        if transaction.type == TransactionType.SALE and item is not None and not item.is_service:
+            before = Decimal(item.stock_level or 0)
+            lines.append(f"{qty:g} goes back into stock ({before:g} → {before + qty:g}).")
+        elif transaction.type == TransactionType.INVENTORY_ADJUSTMENT and item is not None:
+            before = Decimal(item.stock_level or 0)
+            lines.append(f"Stock goes down by {qty:g} ({before:g} → {before - qty:g}).")
+        if transaction.customer_id is not None and transaction.type == TransactionType.SALE:
+            lines.append(f"The customer's balance goes down by {_fmt(user.currency, transaction.amount)}.")
+        lines.append("This can't be undone.")
+        preview = " ".join(lines)
+
+        payload = {"transaction_id": str(transaction.id)}
+        proposal = await _create_proposal(db, user, "propose_delete_transaction", payload, preview)
+        return {"reply": preview, "action": "confirm", "proposal_id": str(proposal.id)}
+
     async def _propose_expense(self, db: AsyncSession, user: User, business_id, args: Dict[str, Any]) -> Dict[str, Any]:
         description = (args.get("description") or "expense").strip()
         amount = args.get("amount")
@@ -1133,6 +1352,37 @@ class ChatEngine:
         return {"reply": preview, "action": "confirm", "proposal_id": str(proposal.id)}
 
     async def _handle_undo(self, db: AsyncSession, user: User) -> Dict[str, Any]:
+        """Volume 6 "undo that", said right after an entry is confirmed: reverse that entry --
+        and with it its stock movement, its cost of goods and any customer balance -- rather than
+        only reversing a profile edit, which is all this used to do."""
+        business_id = user.business_id or user.id
+        remembered = self._last_transaction_undo.pop(str(user.id), None)
+        transaction = None
+        if remembered:
+            transaction = await get_owned_transaction(db, business_id, uuid.UUID(remembered["transaction_id"]))
+        if transaction is None:
+            # This map only lives in memory, so a restart between recording and undoing loses it.
+            # "Undo that" still means the entry just recorded: the newest sale or expense from the
+            # last 15 minutes, and nothing older than that is touched.
+            stmt = (
+                select(Transaction)
+                .where(
+                    Transaction.business_id == business_id,
+                    Transaction.type.in_([TransactionType.SALE, TransactionType.EXPENSE]),
+                    Transaction.transaction_date >= datetime.utcnow() - timedelta(minutes=15),
+                )
+                .order_by(Transaction.transaction_date.desc())
+                .limit(1)
+            )
+            transaction = (await db.execute(stmt)).scalars().first()
+        if transaction is not None:
+            described = await delete_transaction(db, transaction)
+            await db.commit()
+            return {
+                "reply": f"Undone. The {described} is removed, and your stock and figures have been updated to match.",
+                "action": "reply",
+            }
+
         edit = self._last_profile_edit.pop(str(user.id), None)
         if not edit:
             return {"reply": "There's nothing from this conversation to undo.", "action": "reply"}
@@ -1171,6 +1421,10 @@ class ChatEngine:
                 reply = await self._commit_update_profile_field(db, user, payload)
             elif name == "propose_restock":
                 reply = await self._commit_restock(db, user, business_id, payload)
+            elif name == "propose_edit_transaction":
+                reply = await self._commit_edit_transaction(db, user, business_id, payload)
+            elif name == "propose_delete_transaction":
+                reply = await self._commit_delete_transaction(db, user, business_id, payload)
             else:
                 reply = "Done."
             await db.commit()
@@ -1216,17 +1470,24 @@ class ChatEngine:
             else:
                 cogs_complete = False
 
+        # A credit sale carries a link to the customer whose balance it moves, so a later
+        # correction can move that balance with it instead of leaving the debt standing
+        # (see app/services/transaction_corrections.py).
+        customer = None
+        if payload.get("payment_type") == "credit" and payload.get("customer_name"):
+            customer = await _find_or_create_customer(db, business_id, payload["customer_name"])
+            customer.outstanding_balance = (customer.outstanding_balance or Decimal(0)) + total
+
         transaction = Transaction(
             user_id=user.id, business_id=business_id, item_id=first_item_id,
+            customer_id=customer.id if customer else None,
             type=TransactionType.SALE, amount=total, currency=user.currency,
             description=desc, category="Sales Revenue", quantity=Decimal(str(line_items[0]["quantity"])),
             cost_of_goods=cost_of_goods, cost_of_goods_complete=cogs_complete,
         )
         db.add(transaction)
-
-        if payload.get("payment_type") == "credit" and payload.get("customer_name"):
-            customer = await _find_or_create_customer(db, business_id, payload["customer_name"])
-            customer.outstanding_balance = (customer.outstanding_balance or Decimal(0)) + total
+        await db.flush()
+        self._remember_for_undo(user, transaction)
 
         return f"Recorded. {desc}, {_fmt(user.currency, total)}."
 
@@ -1262,6 +1523,8 @@ class ChatEngine:
             description=payload["description"], category=payload["category"], quantity=Decimal(1),
         )
         db.add(transaction)
+        await db.flush()
+        self._remember_for_undo(user, transaction)
         return f"Recorded. {payload['description']}, {_fmt(user.currency, payload['amount'])} ({payload['category']})."
 
     async def _commit_mark_customer_paid(self, db: AsyncSession, payload: Dict[str, Any]) -> str:
@@ -1352,6 +1615,39 @@ class ChatEngine:
             return "That invoice no longer exists."
         invoice.status = InvoiceStatus.PAID
         return f"Marked invoice {invoice.invoice_number} for {invoice.customer_name} as paid."
+
+    def _remember_for_undo(self, user: User, transaction: Transaction) -> None:
+        self._last_transaction_undo[str(user.id)] = {"transaction_id": str(transaction.id)}
+
+    async def _commit_edit_transaction(self, db: AsyncSession, user: User, business_id, payload: Dict[str, Any]) -> str:
+        transaction = await get_owned_transaction(db, business_id, uuid.UUID(payload["transaction_id"]))
+        if transaction is None:
+            return "That entry no longer exists."
+        changes: Dict[str, Any] = {}
+        for key, value in (payload.get("changes") or {}).items():
+            if key in ("amount", "quantity"):
+                changes[key] = Decimal(str(value))
+            elif key == "item_id":
+                changes[key] = uuid.UUID(value)
+            elif key == "transaction_date":
+                changes[key] = datetime.fromisoformat(value)
+            else:
+                changes[key] = value
+        try:
+            await apply_edit(db, business_id, transaction, changes)
+        except CorrectionError as exc:
+            return str(exc)
+        return (
+            f"Corrected. {phrase(transaction)}, {_fmt(user.currency, transaction.amount)}. "
+            "Your stock and figures have been updated to match."
+        )
+
+    async def _commit_delete_transaction(self, db: AsyncSession, user: User, business_id, payload: Dict[str, Any]) -> str:
+        transaction = await get_owned_transaction(db, business_id, uuid.UUID(payload["transaction_id"]))
+        if transaction is None:
+            return "That entry is already gone."
+        described = await delete_transaction(db, transaction)
+        return f"Deleted. The {described} is gone, and your stock and figures have been updated to match."
 
     # ─── Read-only (L1) tools ────────────────────────────────────────────────────────────────
 

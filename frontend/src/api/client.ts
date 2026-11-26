@@ -75,13 +75,23 @@ class ApiClient {
     return data;
   }
 
-  // === Transactions (Backend: POST + GET only, no PUT/DELETE) ===
+  // === Transactions ===
   async getTransactions(skip = 0, limit = 200) {
     return this.request<{ total: number; items: any[] }>(`/transactions?skip=${skip}&limit=${limit}`);
   }
 
   async createTransaction(data: any) {
     return this.request('/transactions', { method: 'POST', body: JSON.stringify(data) });
+  }
+
+  // Correcting an entry: owner only, the server scopes it to her own business and refuses a
+  // Worker outright. Both return the updated/deleted record, so the page re-reads real state.
+  async updateTransaction(id: string, data: any) {
+    return this.request<any>(`/transactions/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  }
+
+  async deleteTransaction(id: string) {
+    return this.request<{ ok: boolean; message: string }>(`/transactions/${id}`, { method: 'DELETE' });
   }
 
   // === Chat/NLP ===

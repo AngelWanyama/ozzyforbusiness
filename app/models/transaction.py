@@ -18,6 +18,10 @@ class Transaction(Base):
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
     business_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     item_id = Column(UUID(as_uuid=True), ForeignKey("items.id"), nullable=True)
+    # Set only for a credit sale -- the customer whose outstanding balance this entry moved.
+    # Needed so a correction can move that balance with it (see transaction_corrections.py);
+    # without it a deleted credit sale would leave the debt standing.
+    customer_id = Column(UUID(as_uuid=True), ForeignKey("customers.id"), nullable=True)
     type = Column(Enum(TransactionType), nullable=False)
     amount = Column(Numeric(precision=18, scale=2), nullable=False)
     currency = Column(String, nullable=False)

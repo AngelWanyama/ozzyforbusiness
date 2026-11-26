@@ -18,9 +18,24 @@ class TransactionBase(BaseModel):
 class TransactionCreate(TransactionBase):
     pass
 
+class TransactionUpdate(BaseModel):
+    """What the owner may change about an entry she already recorded. Every field optional, only
+    the ones sent are applied. `type` is accepted only so a request that tries to change it can be
+    refused with a plain answer -- a sale cannot become an expense, that is a delete plus a new
+    entry (owner's rule, 2026-11-26)."""
+    type: Optional[TransactionType] = None
+    amount: Optional[Decimal] = None
+    quantity: Optional[Decimal] = None
+    description: Optional[str] = None
+    category: Optional[str] = None
+    transaction_date: Optional[datetime] = None
+    item_id: Optional[UUID] = None
+    customer_id: Optional[UUID] = None
+
 class Transaction(TransactionBase):
     id: UUID
     user_id: UUID
+    customer_id: Optional[UUID] = None
     transaction_date: datetime
 
     model_config = ConfigDict(from_attributes=True)

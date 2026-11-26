@@ -21,6 +21,14 @@ interface Txn {
 
 type DateRange = 'all' | 'today' | 'week' | 'month';
 
+interface EditForm {
+  description: string;
+  amount: string;
+  quantity: string;
+  category: string;
+  date: string;
+}
+
 export default function Transactions() {
   const [txns, setTxns] = useState<Txn[]>([]);
   const [loading, setLoading] = useState(true);
@@ -31,17 +39,35 @@ export default function Transactions() {
   const [filterOpen, setFilterOpen] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [role, setRole] = useState('owner');
+  // Correcting an entry: an edit form open on one row, and the plain yes/no on a delete.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [form, setForm] = useState<EditForm | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [actionError, setActionError] = useState('');
+
+  // Everything on screen is read back from the server. After an edit or a delete the list (and
+  // the totals the rest of the app shows) are re-fetched, never patched by hand, so a correction
+  // that moved stock or profit is visible as the server actually recorded it.
+  const loadActivity = async () => {
+    setError('');
+    try {
+      const res: any = await api.getTransactions();
+      const items = res?.items || res || [];
+      setTxns(Array.isArray(items) ? items : []);
+      const summary: any = await api.getReportSummary().catch(() => null);
+      if (summary?.currency) setCur(summary.currency);
+    } catch {
+      setError("Couldn't load your activity. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     api.getMe().then((u: any) => setRole(u?.role || 'owner')).catch(() => {});
     api.getReportSummary().then((s: any) => { if (s?.currency) setCur(s.currency); }).catch(() => {});
-    api.getTransactions()
-      .then((res: any) => {
-        const items = res?.items || res || [];
-        setTxns(Array.isArray(items) ? items : []);
-      })
-      .catch(() => setError("Couldn't load your activity. Please try again."))
-      .finally(() => setLoading(false));
+    loadActivity();
   }, []);
 
   const isInflow = (t: Txn) => (t.type || t.intent) === 'sale';
@@ -59,6 +85,7 @@ export default function Transactions() {
   const amountOf = (t: Txn) => Number(t.amount || 0);
   const qtyOf = (t: Txn) => Number(t.quantity || 0);
   const money = (n: number) => `${cur} ${Number(n || 0).toLocaleString()}`;
+  const idOf = (t: Txn) => (t.id == null ? '' : String(t.id));
 
   // Warm, plain-language explanation using only real data
   const explain = (t: Txn) => {
@@ -77,6 +104,87 @@ export default function Transactions() {
         return `You bought ${qty} ${name}, each at ${money(each)}. Money went out: ${money(total)}.`;
       }
       return `You bought ${name}. Money went out: ${money(total)}.`;
+    }
+  };
+
+  // ─── Correcting an entry (owner only; a Worker never gets these buttons) ──────────────────
+  const canCorrect = role === 'owner';
+
+  const openEdit = (t: Txn) => {
+    setActionError('');
+    setNotice('');
+    setEditing(idOf(t));
+    setForm({
+      description: titleOf(t),
+      amount: String(amountOf(t)),
+      quantity: String(qtyOf(t) || 1),
+      category: catOf(t),
+      date: dateOf(t).toISOString().slice(0, 10),
+    });
+  };
+
+  const closeEdit = () => { setEditing(null); setForm(null); setActionError(''); };
+
+  const saveEdit = async (t: Txn) => {
+    const id = idOf(t);
+    if (!form || !id) return;
+    setSaving(true);
+    setActionError('');
+    try {
+      // Only what actually changed is sent, so the server never re-snapshots a figure the owner
+      // didn't touch.
+      const payload: any = {};
+      const description = form.description.trim();
+      if (description && description !== (t.description || '')) payload.description = description;
+
+      const amount = Number(form.amount);
+      if (!Number.isFinite(amount) || amount < 0) throw new Error('Enter the amount as a number.');
+      if (amount !== amountOf(t)) payload.amount = amount;
+
+      if (isInflow(t) && form.quantity.trim() !== '') {
+        const qty = Number(form.quantity);
+        if (!Number.isFinite(qty) || qty <= 0) throw new Error('Enter a quantity of 1 or more.');
+        if (qty !== qtyOf(t)) payload.quantity = qty;
+      }
+
+      const category = form.category.trim();
+      if (category !== catOf(t)) payload.category = category;
+
+      const originalDate = dateOf(t).toISOString().slice(0, 10);
+      if (form.date && form.date !== originalDate) {
+        // Keep the entry's original time of day, only the day itself is being corrected.
+        const raw = t.transaction_date || t.created_at || t.date || '';
+        const timePart = raw.includes('T') ? raw.split('T')[1].slice(0, 8) : '00:00:00';
+        payload.transaction_date = `${form.date}T${timePart}`;
+      }
+
+      if (Object.keys(payload).length === 0) { closeEdit(); return; }
+
+      await api.updateTransaction(id, payload);
+      closeEdit();
+      setNotice('Corrected. Your stock and figures are updated.');
+      await loadActivity();
+    } catch (e: any) {
+      setActionError(e?.message || "Couldn't save that change. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeEntry = async (t: Txn) => {
+    const id = idOf(t);
+    if (!id) return;
+    // Asked once, plainly. No second dialog, no Ozzy confirmation — it is her own record.
+    if (!window.confirm("Delete this entry? This can't be undone.")) return;
+    setActionError('');
+    setNotice('');
+    try {
+      const res: any = await api.deleteTransaction(id);
+      setExpanded(null);
+      setNotice(res?.message || 'Deleted. Your stock and figures are updated.');
+      await loadActivity();
+    } catch (e: any) {
+      setActionError(e?.message || "Couldn't delete that entry. Please try again.");
     }
   };
 
@@ -123,6 +231,88 @@ export default function Transactions() {
   const timeLabel = (t: Txn) => dateOf(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const rowKey = (t: Txn, i: number) => String(t.id ?? `${titleOf(t)}-${i}`);
 
+  const inputClass = 'w-full h-[44px] px-3 bg-surface-container-lowest rounded-lg border border-outline-variant focus:ring-2 focus:ring-primary-container transition-all font-body-md outline-none';
+
+  const EditFormFields = ({ t }: { t: Txn }) => {
+    if (!form) return null;
+    return (
+      <div className="mt-md space-y-2">
+        <label className="block">
+          <span className="font-label-md text-label-md text-outline">What was it</span>
+          <input
+            className={inputClass}
+            value={form.description}
+            onChange={e => setForm({ ...form, description: e.target.value })}
+            placeholder="e.g. Dress"
+          />
+        </label>
+        <div className="flex gap-2">
+          <label className="block flex-1">
+            <span className="font-label-md text-label-md text-outline">Amount ({cur})</span>
+            <input
+              className={inputClass}
+              inputMode="decimal"
+              value={form.amount}
+              onChange={e => setForm({ ...form, amount: e.target.value })}
+            />
+          </label>
+          {isInflow(t) && (
+            <label className="block w-[110px]">
+              <span className="font-label-md text-label-md text-outline">Quantity</span>
+              <input
+                className={inputClass}
+                inputMode="decimal"
+                value={form.quantity}
+                onChange={e => setForm({ ...form, quantity: e.target.value })}
+              />
+            </label>
+          )}
+        </div>
+        <div className="flex gap-2">
+          <label className="block flex-1">
+            <span className="font-label-md text-label-md text-outline">Category</span>
+            <input
+              className={inputClass}
+              value={form.category}
+              onChange={e => setForm({ ...form, category: e.target.value })}
+              placeholder="e.g. Transport"
+            />
+          </label>
+          <label className="block w-[150px]">
+            <span className="font-label-md text-label-md text-outline">Date</span>
+            <input
+              className={inputClass}
+              type="date"
+              value={form.date}
+              onChange={e => setForm({ ...form, date: e.target.value })}
+            />
+          </label>
+        </div>
+        {isInflow(t) && (
+          <p className="font-body-md text-body-md text-outline">
+            Changing the quantity or product moves your stock to match.
+          </p>
+        )}
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            onClick={() => saveEdit(t)}
+            disabled={saving}
+            className="px-md py-2 rounded-lg bg-primary text-white font-label-md text-label-md active:scale-95 transition-transform disabled:opacity-60"
+          >
+            {saving ? 'Saving...' : 'Save change'}
+          </button>
+          <button
+            onClick={closeEdit}
+            disabled={saving}
+            className="px-md py-2 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface-variant active:scale-95 transition-transform"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const Row = ({ t, k }: { t: Txn; k: string }) => {
     const inflow = isInflow(t);
     const open = expanded === k;
@@ -153,6 +343,23 @@ export default function Transactions() {
               {catOf(t) && (
                 <p className="mt-2 font-label-md text-label-md text-outline">Category: {catOf(t)}</p>
               )}
+              {canCorrect && idOf(t) && editing !== k && (
+                <div className="mt-md flex items-center gap-2">
+                  <button
+                    onClick={() => openEdit(t)}
+                    className="flex items-center gap-1 px-md py-2 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface active:scale-95 transition-transform"
+                  >
+                    <Icon name="edit" className="text-[18px]" /> Edit
+                  </button>
+                  <button
+                    onClick={() => removeEntry(t)}
+                    className="flex items-center gap-1 px-md py-2 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-red-600 active:scale-95 transition-transform"
+                  >
+                    <Icon name="delete" className="text-[18px]" /> Delete
+                  </button>
+                </div>
+              )}
+              {canCorrect && editing === k && <EditFormFields t={t} />}
             </div>
           </div>
         )}
@@ -178,6 +385,15 @@ export default function Transactions() {
     <div className="min-h-screen p-md md:p-xl lg:p-xxl">
       <div className="max-w-[900px] mx-auto">
         <h2 className="font-headline-lg text-headline-lg text-primary mb-md">Activities</h2>
+
+        {(notice || actionError) && (
+          <div className={`mb-lg flex items-start gap-2 p-md rounded-lg ${actionError ? 'bg-red-50' : 'bg-surface-container-low'}`}>
+            <Icon name={actionError ? 'error' : 'check_circle'} className={actionError ? 'text-red-600 mt-0.5' : 'text-green-600 mt-0.5'} />
+            <p className={`font-body-md text-body-md ${actionError ? 'text-red-700' : 'text-on-surface'}`}>
+              {actionError || notice}
+            </p>
+          </div>
+        )}
 
         <div className="flex items-center gap-sm mb-lg">
           <div className="relative flex-1">
