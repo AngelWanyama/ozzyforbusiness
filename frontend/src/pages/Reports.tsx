@@ -167,11 +167,11 @@ export default function Reports() {
           </div>
           <div className="col-span-12 md:col-span-4 bg-white p-lg rounded-xl border border-outline-variant hover:shadow-sm transition-shadow">
             <div className="flex justify-between items-start mb-md">
-              <div className="p-2 bg-secondary-container/20 rounded-lg"><Icon name="payments" className="text-secondary" /></div>
+              <div className="p-2 bg-red-50 rounded-lg"><Icon name="payments" className="text-red-600" /></div>
               <ChangeBadge pct={data.expenses_change_pct} invert />
             </div>
             <p className="font-label-md text-label-md text-outline uppercase tracking-wider mb-1">Money Spent</p>
-            <h2 className="font-headline-md text-headline-md text-on-surface">{fmt(data.total_expenses)}</h2>
+            <h2 className="font-headline-md text-headline-md text-red-600">{fmt(data.total_expenses)}</h2>
           </div>
           <div className="col-span-12 md:col-span-4 bg-white p-lg rounded-xl border border-outline-variant hover:shadow-sm transition-shadow">
             <div className="flex justify-between items-start mb-md">

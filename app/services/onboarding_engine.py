@@ -105,8 +105,8 @@ def completion_message(state: Dict[str, Any]) -> str:
         "From here, you can talk to me naturally. Tell me when you make a sale, record an "
         "expense, ask about your business, check your stock, or ask me to help you understand "
         "your numbers.\n\n"
-        "You don't need to know accounting. Just tell me what happened, and I'll help with the "
-        "rest. \U0001F60A"
+        "You don't need to know any of the jargon. Just tell me what happened, and I'll help "
+        "with the rest. \U0001F60A"
     )
 
 
@@ -534,10 +534,16 @@ async def interpret_onboarding_message(user: User, state: Dict[str, Any], text: 
         pending_item = _pending_pricing_item_name({"known": known})
         if pending_item:
             item_entry = next((i for i in known.get("stock_items", []) if i["name"] == pending_item), None)
-            if item_entry and item_entry.get("selling_price") is None:
+            if item_entry and (item_entry.get("selling_price") is None or item_entry.get("buying_price") is None):
                 nums = _extract_two_numbers(text)
                 if nums:
-                    item_entry["buying_price"], item_entry["selling_price"] = nums
+                    # The question asks buy price then sell price, in that order. Fill whichever
+                    # of the two the model missed, so a buying price the entrepreneur did give
+                    # isn't dropped just because only the selling price was extracted.
+                    if item_entry.get("buying_price") is None:
+                        item_entry["buying_price"] = nums[0]
+                    if item_entry.get("selling_price") is None:
+                        item_entry["selling_price"] = nums[1]
 
     # See _EMPLOYEES_DECLINE_RE: a plain "No" / "Not right now" to the employees question isn't
     # reliably turned into employees_count=0 by the model, so match it directly here instead.
@@ -711,9 +717,9 @@ def handle_awaiting_capture(user: User, state: Dict[str, Any], text: str) -> Opt
 
 async def finalize_onboarding(db: AsyncSession, user: User, state: Dict[str, Any]) -> None:
     """Writes everything gathered in conversation onto the real profile fields and product
-    catalog, once onboarding actually reaches §3.19. Buying price is kept in onboarding_state
-    only, not persisted onto Item -- there's no buying_price column on the catalog yet, so it's
-    captured faithfully in conversation without silently inventing a place to store it."""
+    catalog, once onboarding actually reaches §3.19. Buying price is saved onto Item.buying_price
+    (cost price) alongside the selling price, so margin and profit work from day one -- the
+    pricing question asks both in one turn, so both come out of the same stock_items entry."""
     known = state.get("known", {})
     if known.get("owner_name"):
         user.owner_name = known["owner_name"]
@@ -741,16 +747,20 @@ async def finalize_onboarding(db: AsyncSession, user: User, state: Dict[str, Any
         stmt = select(Item).where(Item.business_id == business_id, Item.name.ilike(name))
         existing = (await db.execute(stmt)).scalars().first()
         selling_price = item.get("selling_price")
+        buying_price = item.get("buying_price")
         quantity = item.get("quantity")
         if existing:
             if selling_price is not None:
                 existing.unit_price = Decimal(str(selling_price))
+            if buying_price is not None:
+                existing.buying_price = Decimal(str(buying_price))
             if quantity is not None:
                 existing.stock_level = Decimal(str(quantity))
         else:
             db.add(Item(
                 business_id=business_id, user_id=user.id, name=name,
                 unit_price=Decimal(str(selling_price)) if selling_price is not None else None,
+                buying_price=Decimal(str(buying_price)) if buying_price is not None else None,
                 stock_level=Decimal(str(quantity)) if quantity is not None else Decimal(0),
                 is_service=bool(state.get("is_service_business")),
             ))
