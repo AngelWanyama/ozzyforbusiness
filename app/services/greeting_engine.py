@@ -103,7 +103,7 @@ async def get_greeting(db: AsyncSession, user: User) -> Dict[str, Any]:
             best_day_sales = max(day_totals)
 
     low_stock_stmt = select(Item.name).where(
-        Item.user_id == user.id,  # Item isn't business-scoped yet (pre-existing gap, out of scope here)
+        Item.business_id == business_id,
         Item.stock_level > 0,
         Item.stock_level <= LOW_STOCK_THRESHOLD,
     )

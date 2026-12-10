@@ -17,7 +17,8 @@ async def read_items(
     skip: int = 0,
     limit: int = 100
 ):
-    stmt = select(ItemModel).where(ItemModel.user_id == current_user.id).offset(skip).limit(limit)
+    business_id = current_user.business_id or current_user.id
+    stmt = select(ItemModel).where(ItemModel.business_id == business_id).offset(skip).limit(limit)
     result = await db.execute(stmt)
     return result.scalars().all()
 
@@ -45,7 +46,8 @@ async def read_item(
     current_user: User = Depends(get_current_user),
     item_id: uuid.UUID
 ):
-    stmt = select(ItemModel).where(ItemModel.id == item_id, ItemModel.user_id == current_user.id)
+    business_id = current_user.business_id or current_user.id
+    stmt = select(ItemModel).where(ItemModel.id == item_id, ItemModel.business_id == business_id)
     result = await db.execute(stmt)
     item = result.scalars().first()
     if not item:
@@ -60,7 +62,8 @@ async def update_item(
     item_id: uuid.UUID,
     item_in: ItemUpdate
 ):
-    stmt = select(ItemModel).where(ItemModel.id == item_id, ItemModel.user_id == current_user.id)
+    business_id = current_user.business_id or current_user.id
+    stmt = select(ItemModel).where(ItemModel.id == item_id, ItemModel.business_id == business_id)
     result = await db.execute(stmt)
     item = result.scalars().first()
     if not item:
@@ -83,7 +86,8 @@ async def adjust_stock(
     item_id: uuid.UUID,
     adjustment: StockAdjustment
 ):
-    stmt = select(ItemModel).where(ItemModel.id == item_id, ItemModel.user_id == current_user.id)
+    business_id = current_user.business_id or current_user.id
+    stmt = select(ItemModel).where(ItemModel.id == item_id, ItemModel.business_id == business_id)
     result = await db.execute(stmt)
     item = result.scalars().first()
     if not item:

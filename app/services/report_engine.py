@@ -120,7 +120,7 @@ class ReportEngineService:
         cash_on_hand = total_sales - total_expenses
 
         # Inventory Value
-        items_stmt = select(Item).where(Item.user_id == user.id)
+        items_stmt = select(Item).where(Item.business_id == effective_business_id)
         items_res = await db.execute(items_stmt)
         items = items_res.scalars().all()
         
