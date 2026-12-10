@@ -39,8 +39,14 @@ logger = logging.getLogger(__name__)
 # what Ozzy asks about next when more than one thing is still missing.
 FIELD_ORDER = [
     "owner_name", "business_name", "business_description", "business_location",
-    "phone_confirm", "email", "logo", "employees", "stock_items", "pricing",
+    "phone_confirm", "email", "logo", "employees", "stock_items",
+    "pricing_buying", "pricing_selling",
 ]
+
+# §3.16 then §3.17: buying price and selling price are two separate turns, never one sentence.
+# Kept as an ordered pair so the pending stock item is always asked about buying first, then
+# selling, before moving on to the next item.
+PRICING_FIELDS = ("pricing_buying", "pricing_selling")
 
 QUESTIONS = {
     "owner_name": "What should I call you?",
@@ -110,6 +116,17 @@ def completion_message(state: Dict[str, Any]) -> str:
     )
 
 
+def _pending_pricing_item(known: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The one stock item Ozzy is currently asking about: the first still missing either price.
+    Asking per item keeps §3.16 and §3.17 together (buying for a dress, then selling for that
+    same dress) instead of collecting every buying price before any selling price."""
+    return next(
+        (i for i in known.get("stock_items", [])
+         if i.get("buying_price") is None or i.get("selling_price") is None),
+        None,
+    )
+
+
 def _is_known(state: Dict[str, Any], field: str) -> bool:
     known = state.get("known", {})
     declined = state.get("declined", [])
@@ -121,10 +138,16 @@ def _is_known(state: Dict[str, Any], field: str) -> bool:
         if state.get("is_service_business"):
             return True  # §3.13: services skip the inventory conversation entirely
         return bool(known.get("stock_items"))
-    if field == "pricing":
+    if field in PRICING_FIELDS:
         if state.get("is_service_business") or not known.get("stock_items"):
             return True
-        return all(item.get("selling_price") is not None for item in known.get("stock_items", []))
+        if "pricing" in declined:
+            return True  # older state recorded one combined pricing decline
+        item = _pending_pricing_item(known)
+        if item is None:
+            return True
+        key = "buying_price" if field == "pricing_buying" else "selling_price"
+        return item.get(key) is not None
     if field == "logo":
         return "logo_status" in known
     if field == "business_description":
@@ -179,11 +202,15 @@ def question_for(field: str, state: Dict[str, Any], user: User) -> Dict[str, Any
             "kind": "choice", "text": "Would you like to set up your stock now, or add products as you go?",
             "choices": [{"label": "Set it up now", "value": "now"}, {"label": "I'll add products as I go", "value": "later"}],
         }
-    if field == "pricing":
+    if field in PRICING_FIELDS:
         known = state.get("known", {})
-        item = next((i for i in known.get("stock_items", []) if i.get("selling_price") is None), None)
+        item = _pending_pricing_item(known)
         name = item["name"] if item else "that product"
-        return {"kind": "text", "text": f"How much do you normally buy {name} for, and how much do you sell it for?"}
+        if field == "pricing_buying":
+            # §3.16 wording: "How much do you normally buy a dress for?"
+            return {"kind": "text", "text": f"How much do you normally buy {name} for?"}
+        # §3.17, verbatim.
+        return {"kind": "text", "text": "And how much do you normally sell it for?"}
     return {"kind": "text", "text": QUESTIONS[field]}
 
 
@@ -359,11 +386,18 @@ _EMAIL_DECLINE_RE = re.compile(
 _TWO_NUMBERS_RE = re.compile(r"[\d][\d,]*(?:\.\d+)?")
 
 
-def _extract_two_numbers(text: str) -> Optional[tuple]:
-    nums = [float(n.replace(",", "")) for n in _TWO_NUMBERS_RE.findall(text)]
-    if len(nums) == 2:
-        return nums[0], nums[1]
-    return None
+def _extract_numbers(text: str) -> List[float]:
+    return [float(n.replace(",", "")) for n in _TWO_NUMBERS_RE.findall(text)]
+
+
+# §3.16/§3.17 are now separate turns, so an entrepreneur who genuinely doesn't know a price
+# ("I don't remember", "not sure") must be able to move on instead of being asked the same
+# question forever. Same deterministic-decline pattern as employees/email above.
+_PRICE_DECLINE_RE = re.compile(
+    r"^\s*(no|no idea|i\s+don'?t\s+(really\s+)?(know|remember)|not\s+sure|can'?t\s+remember|"
+    r"i\s+forgot|skip|none)\b",
+    re.IGNORECASE,
+)
 
 # Confirmed live (2026-09-22): a message describing a completed sale/expense sent mid-onboarding
 # ("Sold shoes at 50,000 ugx, one pair") gets a warm-sounding conversational acknowledgment from
@@ -376,11 +410,10 @@ def _extract_two_numbers(text: str) -> Optional[tuple]:
 
 
 def _pending_pricing_item_name(state: Dict[str, Any]) -> Optional[str]:
-    """Same lookup question_for's pricing branch uses -- which stock item is still missing a
-    selling price. Shared so the model can be told explicitly what a bare "them"/"it" answer to
-    the pricing question refers to (see target_label in interpret_onboarding_message)."""
-    known = state.get("known", {})
-    item = next((i for i in known.get("stock_items", []) if i.get("selling_price") is None), None)
+    """Same lookup question_for's pricing branches use -- which stock item is still missing a
+    price. Shared so the model can be told explicitly what a bare "them"/"it" answer to the
+    pricing question refers to (see target_label in interpret_onboarding_message)."""
+    item = _pending_pricing_item(state.get("known", {}))
     return item["name"] if item else None
 
 
@@ -403,14 +436,15 @@ async def interpret_onboarding_message(user: User, state: Dict[str, Any], text: 
 
     target = next_missing_field(state)
     target_label = target or "nothing specific"
-    if target == "pricing":
+    if target in PRICING_FIELDS:
         # Confirmed live (2026-09-22): without this, "I buy them at 10000 and sell at 20000"
         # failed to extract into stock_items at all -- the schema requires a "name" per item, and
         # a bare "them"/"it" answer gives the model nothing to fill it with, so it produced
         # nothing rather than guess. Naming the specific pending item removes the ambiguity.
         pending_item = _pending_pricing_item_name(state)
         if pending_item:
-            target_label = f"the buying and selling price for '{pending_item}' -- if they answer with just numbers, or say 'them'/'it', they mean the price of '{pending_item}'"
+            which = "buying price" if target == "pricing_buying" else "selling price"
+            target_label = f"the {which} for '{pending_item}' -- if they answer with just a number, or say 'them'/'it', they mean the price of '{pending_item}'"
     elif target == "employees" and state.get("awaiting") == "employees_count_text":
         # Reached only when handle_awaiting_capture found no plain digit (e.g. "three" spelled
         # out) -- same ambiguity problem as pricing above, name what's actually being asked.
@@ -486,7 +520,7 @@ async def interpret_onboarding_message(user: User, state: Dict[str, Any], text: 
         declined.append("email")
     if args.get("stock_declined"):
         declined.append("stock_items")
-        declined.append("pricing")
+        declined.extend(PRICING_FIELDS)
     if args.get("stock_items"):
         if not old_known.get("stock_items"):
             newly_filled.append("stock_items")
@@ -528,22 +562,30 @@ async def interpret_onboarding_message(user: User, state: Dict[str, Any], text: 
         known[target] = text.strip()
         newly_filled.append(target)
 
-    # See _TWO_NUMBERS_RE: extraction missed the pending item's price entirely, but the message
-    # has exactly two numbers in it -- take them as buy price then sell price, in that order.
-    if target == "pricing":
+    # See _TWO_NUMBERS_RE: extraction missed the pending item's price entirely. §3.16/§3.17 are
+    # now two turns, so a single number answers whichever price was just asked; two numbers in
+    # one message still read as buying then selling, in that order, and fill both at once.
+    if target in PRICING_FIELDS:
         pending_item = _pending_pricing_item_name({"known": known})
         if pending_item:
             item_entry = next((i for i in known.get("stock_items", []) if i["name"] == pending_item), None)
             if item_entry and (item_entry.get("selling_price") is None or item_entry.get("buying_price") is None):
-                nums = _extract_two_numbers(text)
-                if nums:
-                    # The question asks buy price then sell price, in that order. Fill whichever
-                    # of the two the model missed, so a buying price the entrepreneur did give
-                    # isn't dropped just because only the selling price was extracted.
-                    if item_entry.get("buying_price") is None:
+                nums = _extract_numbers(text)
+                if target == "pricing_buying":
+                    if nums and item_entry.get("buying_price") is None:
                         item_entry["buying_price"] = nums[0]
-                    if item_entry.get("selling_price") is None:
+                    if len(nums) >= 2 and item_entry.get("selling_price") is None:
                         item_entry["selling_price"] = nums[1]
+                elif nums and item_entry.get("selling_price") is None:
+                    item_entry["selling_price"] = nums[0]
+
+    # See _PRICE_DECLINE_RE: "I don't remember" to either price question moves on rather than
+    # re-asking the same thing forever now that buying and selling are separate turns.
+    if (
+        target in PRICING_FIELDS and target not in declined
+        and not _extract_numbers(text) and _PRICE_DECLINE_RE.match(text)
+    ):
+        declined.append(target)
 
     # See _EMPLOYEES_DECLINE_RE: a plain "No" / "Not right now" to the employees question isn't
     # reliably turned into employees_count=0 by the model, so match it directly here instead.
@@ -685,7 +727,7 @@ def handle_onboarding_choice(user: User, state: Dict[str, Any], field: str, valu
             return {"state": state, "reply": QUESTIONS["stock_items"], "done": False, "next_field": "stock_items", "kind": "text"}
         # "later"
         declined.append("stock_items")
-        declined.append("pricing")
+        declined.extend(PRICING_FIELDS)
         state = {**state, "known": known, "declined": declined}
         return _advance(state, user, prefix="No problem, you can add products anytime by just telling me what you sold.\n\n")
 
@@ -718,8 +760,8 @@ def handle_awaiting_capture(user: User, state: Dict[str, Any], text: str) -> Opt
 async def finalize_onboarding(db: AsyncSession, user: User, state: Dict[str, Any]) -> None:
     """Writes everything gathered in conversation onto the real profile fields and product
     catalog, once onboarding actually reaches §3.19. Buying price is saved onto Item.buying_price
-    (cost price) alongside the selling price, so margin and profit work from day one -- the
-    pricing question asks both in one turn, so both come out of the same stock_items entry."""
+    (cost price) alongside the selling price, so margin and profit work from day one -- §3.16 and
+    §3.17 are asked as two separate turns, and both land on the same stock_items entry."""
     known = state.get("known", {})
     if known.get("owner_name"):
         user.owner_name = known["owner_name"]

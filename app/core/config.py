@@ -55,5 +55,9 @@ class Settings(BaseSettings):
     class Config:
         case_sensitive = True
         env_file = ".env"
+        # Unknown keys in .env (e.g. a leftover GEMINI_API_KEY) must never stop the app from
+        # booting -- pydantic-settings v2 forbids extras by default, which made the whole app
+        # fail to start from a checkout whose .env carried a key Settings doesn't declare.
+        extra = "ignore"
 
 settings = Settings()

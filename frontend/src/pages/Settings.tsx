@@ -3,6 +3,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/client';
 import { AFRICA_COUNTRIES } from '../data/africaCountries';
+import { TEMPLATES } from './Invoices';
 
 function Icon({ name, className = '' }: { name: string; className?: string }) {
   return <span className={`material-symbols-outlined ${className}`} style={{ fontSize: 'inherit' }}>{name}</span>;
@@ -114,6 +115,9 @@ export default function Settings() {
   const [yearsInBusiness, setYearsInBusiness] = useState('');
   const [logoUrl, setLogoUrl] = useState('');
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  // §9: the invoice/receipt template is chosen here in Settings, not on the Invoices screen.
+  const [receiptTemplate, setReceiptTemplate] = useState('clean_minimal');
+  const [savingTemplate, setSavingTemplate] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -165,6 +169,7 @@ export default function Settings() {
         setYearsInBusiness(u?.years_in_business != null ? String(u.years_in_business) : '');
         setLogoUrl(u?.logo_url || '');
         setNotificationsEnabled(u?.notifications_enabled !== false);
+        setReceiptTemplate(u?.receipt_template || 'clean_minimal');
       })
       .catch(() => {})
       .finally(() => setLoading(false));
@@ -236,6 +241,24 @@ export default function Settings() {
   };
 
   const handleLogout = () => { logout(); navigate('/login'); };
+
+  // Saves the moment a template is tapped, like the notifications toggle -- the choice is
+  // remembered on the profile and auto-applied to every invoice and receipt from then on.
+  const chooseTemplate = async (id: string) => {
+    if (id === receiptTemplate || savingTemplate) return;
+    const previous = receiptTemplate;
+    setSavingTemplate(true);
+    setReceiptTemplate(id);
+    try {
+      await api.updateMe({ receipt_template: id });
+      showToast('Invoice template updated.');
+    } catch {
+      setReceiptTemplate(previous);
+      showToast('Could not save your template. Try again.');
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
 
   const openAddWorker = () => {
     setAddWorkerOpen(true);
@@ -428,6 +451,27 @@ export default function Settings() {
                 <span className="font-label-md text-label-md text-on-surface-variant">View Invoices &amp; Receipts</span>
                 <span className="text-outline group-hover:translate-x-1 transition-transform text-[20px]"><Icon name="chevron_right" /></span>
               </button>
+            </div>
+            {/* §9: template choice lives in Settings, applied to every invoice and receipt after. */}
+            <div className="pt-md border-t border-outline-variant space-y-sm">
+              <p className="font-label-md text-label-md text-on-surface-variant">Invoice &amp; Receipt Template</p>
+              <div className="grid grid-cols-1 gap-sm">
+                {TEMPLATES.map(t => (
+                  <button
+                    key={t.id}
+                    onClick={() => chooseTemplate(t.id)}
+                    disabled={savingTemplate}
+                    className={`flex items-center gap-sm text-left rounded-lg border-2 p-sm transition-all active:scale-[0.99] disabled:opacity-60 ${receiptTemplate === t.id ? 'border-primary bg-primary/5' : 'border-outline-variant hover:bg-surface-container-low'}`}
+                  >
+                    <span className={`w-10 h-10 rounded-md bg-gradient-to-br ${t.color} border border-outline-variant shrink-0`} />
+                    <span className="flex-grow">
+                      <span className="block font-label-md text-label-md text-on-surface font-bold">{t.name}</span>
+                      <span className="block text-[12px] text-on-surface-variant">{t.desc}</span>
+                    </span>
+                    {receiptTemplate === t.id && <span className="text-primary text-[20px]"><Icon name="check_circle" /></span>}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
