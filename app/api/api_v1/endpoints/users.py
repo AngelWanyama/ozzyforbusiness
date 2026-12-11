@@ -31,9 +31,10 @@ async def get_user_usage(current_user: User = Depends(get_current_user)):
 async def upgrade_user_plan(
     upgrade_data: UserUpgrade,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_owner)
 ):
-    # In a real app, we'd verify the payment session here
+    """Owner-only (Volume 17): changing the plan is an account-level change (L4), not something a
+    Worker may do on the business's behalf. In a real app, we'd verify the payment session here."""
     current_user.plan_type = PlanType.PAID
     # Set expiry to 30 days from now for example
     current_user.payment_expiry_date = datetime.utcnow() + timedelta(days=30)

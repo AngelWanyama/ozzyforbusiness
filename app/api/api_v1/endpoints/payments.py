@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request,
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, require_owner
 from app.models.user import User, PlanType
 from app.models.payment import Payment, PaymentStatus, PaymentMethod
 from app.schemas.payment import PaymentSchema, MobileMoneyInitiateRequest
@@ -18,9 +18,11 @@ router = APIRouter()
 async def initiate_mobile_money_payment(
     *,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_owner),
     payment_in: MobileMoneyInitiateRequest
 ):
+    # Owner-only (Volume 17): paying for a plan is an account-level change (L4) that commits the
+    # business's money, so a Worker may never start one on the owner's behalf.
     method = PaymentMethod.MTN_UGANDA if payment_in.provider.lower() == "mtn" else PaymentMethod.AIRTEL_UGANDA
     
     # 1. Create a pending payment record
@@ -73,10 +75,11 @@ async def airtel_webhook(request: Request, db: AsyncSession = Depends(get_db)):
 async def create_card_payment(
     *,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_owner),
     amount: float = Query(...),
     plan_type: str = Query(...)
 ):
+    # Owner-only, same reason as /mobile-money/initiate above.
     tx_ref = f"ozzy_{uuid.uuid4().hex[:10]}"
     
     payment = Payment(

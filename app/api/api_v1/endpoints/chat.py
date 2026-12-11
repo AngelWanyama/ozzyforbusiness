@@ -14,7 +14,7 @@ from app.services.ai_client import ai_client
 from app.services import onboarding_engine as ob
 from app.services.receipt_scanner import receipt_scanner
 from app.services.greeting_engine import get_greeting
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, require_owner
 from app.models.user import User
 
 router = APIRouter()
@@ -99,10 +99,14 @@ async def onboarding_start(
 async def onboarding_message(
     request: OnboardingMessageRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_owner),
 ):
     """Every free-text onboarding turn — real model interpretation extracting every fact the
-    message contains (§3.7, §3.20), never just the one field that was last asked about."""
+    message contains (§3.7, §3.20), never just the one field that was last asked about.
+
+    Owner-only (Volume 17): onboarding writes the business's own name, type, location, currency,
+    logo and contact details, which is a Settings change. A Worker is never onboarded — they join
+    through an invite code — so nothing legitimate is lost by gating it here."""
     state = current_user.onboarding_state or {}
     try:
         captured = ob.handle_awaiting_capture(current_user, state, request.text)
@@ -124,10 +128,11 @@ async def onboarding_message(
 async def onboarding_choice(
     request: OnboardingChoiceRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_owner),
 ):
     """§3.9 (phone) and §3.11 (logo) — the two places a button earns its place per Volume 2,
-    handled deterministically, no model call."""
+    handled deterministically, no model call. Owner-only for the same reason as
+    /onboarding-message: it writes business profile fields."""
     state = current_user.onboarding_state or {}
     try:
         result = ob.handle_onboarding_choice(current_user, state, request.field, request.value)
